@@ -11,4 +11,7 @@ COPY . .
 RUN pip3 install --no-cache-dir --break-system-packages -r requirements.txt playwright
 RUN python3 -m playwright install --with-deps chromium
 
+ENV PORT=3000
+EXPOSE 3000
+
 CMD ["node", "server.js"]
